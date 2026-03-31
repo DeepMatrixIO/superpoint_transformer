@@ -337,9 +337,37 @@ def _group_data(
         if has_obj:
             for data_ in data_list:
                 data_.obj.is_index_value[0] = False
+
+        # Extract 'sub' Clusters before batching. CSRBatch.from_list
+        # treats is_index_value entries with a v.max()+1 per-chunk offset,
+        # which is designed for LOCAL indices. But 'sub' stores GLOBAL raw
+        # point indices (saved by SaveNodeIndex before GridSampling3D), so
+        # those offsets would corrupt them (~293M offset per chunk).
+        sub_list = []
+        has_sub = any('sub' in d._store for d in data_list)
+        if has_sub:
+            for d in data_list:
+                sub_list.append(d.sub)
+                if 'sub' in d._store:
+                    del d._store['sub']
+
         batch = Batch.from_data_list(data_list)
         if has_obj:
             batch.obj.is_index_value[0] = True
+
+        # Reconstruct 'sub' with global point indices intact (no offset).
+        if has_sub and all(s is not None for s in sub_list):
+            device = sub_list[0].device
+            val_offsets = torch.cumsum(
+                torch.tensor(
+                    [0] + [s.num_items for s in sub_list[:-1]],
+                    dtype=torch.long, device=device),
+                dim=0)
+            combined_pointers = torch.cat(
+                [torch.tensor([0], dtype=torch.long, device=device)]
+                + [s.pointers[1:] + o for s, o in zip(sub_list, val_offsets)])
+            combined_points = torch.cat([s.points.long() for s in sub_list])
+            batch.sub = Cluster(combined_pointers, combined_points, dense=False)
 
         # TODO: this will not handle well objects which are not of size
         #  num_points. e.g. if pos_offset is a single scalar for the

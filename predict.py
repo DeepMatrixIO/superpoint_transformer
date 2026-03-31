@@ -169,11 +169,10 @@ def compute_raw_to_voxel_index(raw_pos, voxel_pos, grid_size):
     raw_q = torch.div(raw_pos, grid_size, rounding_mode='floor').long()
     vox_q = torch.div(voxel_pos, grid_size, rounding_mode='floor').long()
 
-    all_q = torch.cat([raw_q, vox_q], dim=0)
-    offset = all_q.min(dim=0).values
+    offset = torch.min(raw_q.min(dim=0).values, vox_q.min(dim=0).values)
     raw_q = raw_q - offset
     vox_q = vox_q - offset
-    max_vals = all_q.max(dim=0).values - offset + 1
+    max_vals = torch.max(raw_q.max(dim=0).values, vox_q.max(dim=0).values) + 1
 
     mult = torch.tensor(
         [max_vals[1] * max_vals[2], max_vals[2], 1], dtype=torch.long)
@@ -182,7 +181,12 @@ def compute_raw_to_voxel_index(raw_pos, voxel_pos, grid_size):
 
     sorted_vox_hash, vox_sort_idx = vox_hash.sort()
     raw_in_sorted = torch.searchsorted(sorted_vox_hash, raw_hash)
-    raw_to_voxel = vox_sort_idx[raw_in_sorted.clamp(max=vox_sort_idx.shape[0] - 1)]
+    clamped = raw_in_sorted.clamp(max=vox_sort_idx.shape[0] - 1)
+    n_unmatched = (sorted_vox_hash[clamped] != raw_hash).sum().item()
+    if n_unmatched > 0:
+        print(f"WARNING: {n_unmatched} raw points had no exact voxel hash match "
+              f"(likely float32 grid-boundary precision); assigned to nearest voxel.")
+    raw_to_voxel = vox_sort_idx[clamped]
 
     return raw_to_voxel
 
