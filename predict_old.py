@@ -129,11 +129,36 @@ def write_results_to_laz(
 
     data = nag[nag_level]
 
+    # pos = data.pos.cpu().float()
+    # if getattr(data, 'pos_offset', None) is not None:
+    #     pos = pos + data.pos_offset.cpu().float()
+
+    # header = laspy.LasHeader(point_format=6, version="1.4")
+    # header.offsets = pos.min(dim=0).values.numpy()
+    # header.scales = np.array([0.001, 0.001, 0.001])
+
+    # las = laspy.LasData(header)
+    # las.x = pos[:, 0].numpy()
+    # las.y = pos[:, 1].numpy()
+    # las.z = pos[:, 2].numpy()
+
     if raw_semseg_y is not None:
         labels = raw_semseg_y.cpu().numpy() #.astype(np.uint8)
         if remap:
             labels = TRAINID2ID[labels]
         las.classification = labels.astype(np.uint8)
+
+    # if getattr(data, 'intensity', None) is not None:
+    #     intensity = (data.intensity.cpu().float() * max_intensity)
+    #     las.intensity = intensity.numpy().astype(np.uint16)
+
+    # if getattr(data, 'rgb', None) is not None:
+    #     rgb = data.rgb.cpu().float()
+    #     if rgb.max() <= 1.0:
+    #         rgb = rgb * 65535
+    #     las.red = rgb[:, 0].numpy().astype(np.uint16)
+    #     las.green = rgb[:, 1].numpy().astype(np.uint16)
+    #     las.blue = rgb[:, 2].numpy().astype(np.uint16)
 
     for name in extra_dims:
         attr = getattr(data, name, None)
@@ -158,60 +183,18 @@ def create_model(cfg, ckpt_path):
     model.eval()
     return model
 
-def compute_raw_to_voxel_index(raw_pos, voxel_pos, grid_size):
-    """Recompute the raw→voxel mapping on CPU by quantizing both raw
-    and voxel positions to the same grid used by GridSampling3D, then
-    matching by grid cell hash.
-
-    This bypasses the corrupted sub Cluster from GPU-chunked
-    GridSampling3D.
-    """
-    raw_q = torch.div(raw_pos, grid_size, rounding_mode='floor').long()
-    vox_q = torch.div(voxel_pos, grid_size, rounding_mode='floor').long()
-
-    all_q = torch.cat([raw_q, vox_q], dim=0)
-    offset = all_q.min(dim=0).values
-    raw_q = raw_q - offset
-    vox_q = vox_q - offset
-    max_vals = all_q.max(dim=0).values - offset + 1
-
-    mult = torch.tensor(
-        [max_vals[1] * max_vals[2], max_vals[2], 1], dtype=torch.long)
-    raw_hash = (raw_q * mult).sum(dim=1)
-    vox_hash = (vox_q * mult).sum(dim=1)
-
-    sorted_vox_hash, vox_sort_idx = vox_hash.sort()
-    raw_in_sorted = torch.searchsorted(sorted_vox_hash, raw_hash)
-    raw_to_voxel = vox_sort_idx[raw_in_sorted.clamp(max=vox_sort_idx.shape[0] - 1)]
-
-    return raw_to_voxel
-
-
 def process_local_tile(filepath, output_path=None, ckpt_path=None):
     cfg = init_config("train.yaml", overrides=["experiment=semantic/kitti360"])
     transforms_dict = instantiate_datamodule_transforms(cfg.datamodule)
     print("loaded transforms_dict")
 
     local_data, las = read_local_tile(filepath=filepath)
-    raw_pos = local_data.pos.clone()
-    print(f"raw points: {raw_pos.shape[0]}")
-
     nag = transforms_dict['pre_transform'](local_data)
+    nag = nag.cuda()
     print("pre_transform done")
 
-    voxel_pos = nag[0].pos.cpu().float()
-    super_idx_l0_to_l1 = nag[0].super_index.cpu().clone()
-    grid_size = cfg.datamodule.voxel
-
-    print(f"recomputing raw→voxel mapping on CPU (grid_size={grid_size})...")
-    raw_to_voxel = compute_raw_to_voxel_index(raw_pos, voxel_pos, grid_size)
-    print(f"raw→voxel: shape={raw_to_voxel.shape}, "
-          f"range=[{raw_to_voxel.min()}, {raw_to_voxel.max()}], "
-          f"num_voxels={voxel_pos.shape[0]}")
-
-    nag = nag.cuda()
-
     if 'on_device_test_transform' in transforms_dict:
+        nag = nag.cuda()
         nag = transforms_dict['on_device_test_transform'](nag)
         print("on_device_test_transform done")
 
@@ -220,11 +203,10 @@ def process_local_tile(filepath, output_path=None, ckpt_path=None):
         output = model(nag)
         print("inference done")
 
-    torch.cuda.synchronize()
-    pred = output.semantic_pred().cpu()
-    voxel_pred = pred[super_idx_l0_to_l1]
-    raw_semseg_y = voxel_pred[raw_to_voxel]
-    print(f"full_res_semantic_pred done, shape={raw_semseg_y.shape}")
+    raw_semseg_y = output.full_res_semantic_pred(
+        super_index_level0_to_level1=nag[0].super_index,
+        sub_level0_to_raw=nag[0].sub)
+    print("full_res_semantic_pred done")
 
     write_results_to_laz(las, nag, 0, raw_semseg_y, output_path)
     print(f"wrote results to {output_path}")
