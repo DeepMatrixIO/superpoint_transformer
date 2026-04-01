@@ -50,9 +50,6 @@ def read_local_tile(
     # Create an emty Data object
     data = Data()
     las = laspy.read(filepath)
-    # las.x -= las.x.min()
-    # las.y -= las.y.min()
-    # las.z -= las.z.min()
 
     # Populate data with point coordinates 
     if xyz:
@@ -68,6 +65,7 @@ def read_local_tile(
         data.pos = (pos - pos_offset).float()
         data.pos_offset = pos_offset
         # data.pos_offset = torch.tensor([las.x.min(), las.y.min(), las.z.min()])
+        print(f"pos shape: {data.pos.shape}")
 
     # Populate data with point RGB colors
     if rgb:
@@ -75,19 +73,19 @@ def read_local_tile(
         data.rgb = to_float_rgb(torch.stack([
             torch.FloatTensor(las[axis].astype('float32') / 65535)
             for axis in ["red", "green", "blue"]], dim=-1))
-
+        print(f"rgb shape: {data.rgb.shape}")
     # Populate data with point LiDAR intensity
     if intensity:
         # Heuristic to bring the intensity distribution in [0, 1]
         data.intensity = torch.FloatTensor(
             las['intensity'].astype('float32')
         ).clip(min=0, max=max_intensity) / max_intensity
-
+        print(f"intensity shape: {data.intensity.shape}")
     # Populate data with point semantic segmentation labels
     if semantic:
         y = torch.LongTensor(las['classification'])
         data.y = torch.from_numpy(ID2TRAINID)[y] if remap else y
-
+        print(f"y shape: {data.y.shape}")
     # Populate data with point panoptic segmentation labels
     if instance:
         raise NotImplementedError("The dataset does not contain instance labels.")
@@ -127,27 +125,30 @@ def write_results_to_laz(
     if extra_dims is None:
         extra_dims = EXTRA_DIMS
 
-    data = nag[nag_level]
-
     if raw_semseg_y is not None:
         labels = raw_semseg_y.cpu().numpy() #.astype(np.uint8)
         if remap:
             labels = TRAINID2ID[labels]
         las.classification = labels.astype(np.uint8)
+    
+    data = nag[nag_level]
+    # super_index_level0_to_level1 = data.super_index
+    super_index_raw_to_level0 = data.sub.to_super_index()
 
     for name in extra_dims:
-        attr = getattr(data, name, None)
+        attr = data[name][super_index_raw_to_level0]
         if attr is None:
             print(f"Extra dimension {name} not found in data")
             continue
         values = attr.cpu().numpy().squeeze()
         las.add_extra_dim(laspy.ExtraBytesParams(name=name, type=np.float32))
+        print(f"{name} before shape: {data[name].shape}, after shape: {values.shape}")
         las[name] = values.astype(np.float32)
 
     if output_path is not None:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path = output_path.with_suffix('with_results.laz')
+        # output_path = output_path.with_suffix('with_results.laz')
     las.write(str(output_path))
     print(f"Wrote {las.header.point_count} points to {output_path}")
 
@@ -158,64 +159,18 @@ def create_model(cfg, ckpt_path):
     model.eval()
     return model
 
-def compute_raw_to_voxel_index(raw_pos, voxel_pos, grid_size):
-    """Recompute the raw→voxel mapping on CPU by quantizing both raw
-    and voxel positions to the same grid used by GridSampling3D, then
-    matching by grid cell hash.
-
-    This bypasses the corrupted sub Cluster from GPU-chunked
-    GridSampling3D.
-    """
-    raw_q = torch.div(raw_pos, grid_size, rounding_mode='floor').long()
-    vox_q = torch.div(voxel_pos, grid_size, rounding_mode='floor').long()
-
-    offset = torch.min(raw_q.min(dim=0).values, vox_q.min(dim=0).values)
-    raw_q = raw_q - offset
-    vox_q = vox_q - offset
-    max_vals = torch.max(raw_q.max(dim=0).values, vox_q.max(dim=0).values) + 1
-
-    mult = torch.tensor(
-        [max_vals[1] * max_vals[2], max_vals[2], 1], dtype=torch.long)
-    raw_hash = (raw_q * mult).sum(dim=1)
-    vox_hash = (vox_q * mult).sum(dim=1)
-
-    sorted_vox_hash, vox_sort_idx = vox_hash.sort()
-    raw_in_sorted = torch.searchsorted(sorted_vox_hash, raw_hash)
-    clamped = raw_in_sorted.clamp(max=vox_sort_idx.shape[0] - 1)
-    n_unmatched = (sorted_vox_hash[clamped] != raw_hash).sum().item()
-    if n_unmatched > 0:
-        print(f"WARNING: {n_unmatched} raw points had no exact voxel hash match "
-              f"(likely float32 grid-boundary precision); assigned to nearest voxel.")
-    raw_to_voxel = vox_sort_idx[clamped]
-
-    return raw_to_voxel
-
-
 def process_local_tile(filepath, output_path=None, ckpt_path=None):
     cfg = init_config("train.yaml", overrides=["experiment=semantic/kitti360"])
     transforms_dict = instantiate_datamodule_transforms(cfg.datamodule)
     print("loaded transforms_dict")
 
     local_data, las = read_local_tile(filepath=filepath)
-    raw_pos = local_data.pos.clone()
-    print(f"raw points: {raw_pos.shape[0]}")
-
     nag = transforms_dict['pre_transform'](local_data)
+    nag = nag.cuda()
     print("pre_transform done")
 
-    voxel_pos = nag[0].pos.cpu().float()
-    super_idx_l0_to_l1 = nag[0].super_index.cpu().clone()
-    grid_size = cfg.datamodule.voxel
-
-    print(f"recomputing raw→voxel mapping on CPU (grid_size={grid_size})...")
-    raw_to_voxel = compute_raw_to_voxel_index(raw_pos, voxel_pos, grid_size)
-    print(f"raw→voxel: shape={raw_to_voxel.shape}, "
-          f"range=[{raw_to_voxel.min()}, {raw_to_voxel.max()}], "
-          f"num_voxels={voxel_pos.shape[0]}")
-
-    nag = nag.cuda()
-
     if 'on_device_test_transform' in transforms_dict:
+        nag = nag.cuda()
         nag = transforms_dict['on_device_test_transform'](nag)
         print("on_device_test_transform done")
 
@@ -224,11 +179,10 @@ def process_local_tile(filepath, output_path=None, ckpt_path=None):
         output = model(nag)
         print("inference done")
 
-    torch.cuda.synchronize()
-    pred = output.semantic_pred().cpu()
-    voxel_pred = pred[super_idx_l0_to_l1]
-    raw_semseg_y = voxel_pred[raw_to_voxel]
-    print(f"full_res_semantic_pred done, shape={raw_semseg_y.shape}")
+    raw_semseg_y = output.full_res_semantic_pred(
+        super_index_level0_to_level1=nag[0].super_index,
+        sub_level0_to_raw=nag[0].sub)
+    print("full_res_semantic_pred done")
 
     write_results_to_laz(las, nag, 0, raw_semseg_y, output_path)
     print(f"wrote results to {output_path}")
