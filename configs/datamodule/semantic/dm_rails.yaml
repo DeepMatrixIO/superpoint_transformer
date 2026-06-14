@@ -10,13 +10,14 @@ dataloader:
 
 load_full_res_index: True
 # test_mixed_in_val: True
+# val_mixed_in_train: True
 
 # These parameters are not actually used by the DataModule, but are used
 # here to facilitate model parameterization with config interpolation
 num_classes: 11
 stuff_classes: []
 trainval: False
-pc_tiling: null
+pc_tiling: 5
 
 # Features that will be computed, saved, loaded for points and segments
 
@@ -62,7 +63,7 @@ edge_hf:
 v_edge_hf: []
 
 # hyperparams for pre_transforms
-voxel: 0.35
+voxel: 0.10
 knn: 50
 knn_r: 10
 knn_step: -1
@@ -85,7 +86,7 @@ graph_se_ratio: 0.3
 graph_se_min: 20
 graph_cycles: 3
 graph_margin: 0.5
-graph_chunk: [1e6, 1e5, 1e5]  # reduce if CUDA memory errors
+graph_chunk: [1e5, 1e5, 1e5]  # reduce if CUDA memory errors
 
 # Batch construction parameterization
 sample_segment_ratio: 0.2

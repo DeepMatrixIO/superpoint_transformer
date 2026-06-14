@@ -160,7 +160,7 @@ def create_model(cfg, ckpt_path):
     return model
 
 def process_local_tile(filepath, output_path=None, ckpt_path=None):
-    cfg = init_config("train.yaml", overrides=["experiment=semantic/kitti360"])
+    cfg = init_config("train.yaml", overrides=["experiment=semantic/dm_rails"])
     transforms_dict = instantiate_datamodule_transforms(cfg.datamodule)
     print("loaded transforms_dict")
 
