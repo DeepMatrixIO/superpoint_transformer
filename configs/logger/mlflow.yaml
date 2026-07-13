@@ -3,7 +3,7 @@
 mlflow:
   _target_: pytorch_lightning.loggers.mlflow.MLFlowLogger
   experiment_name: "superpoint_transformer"
-  run_name: "init"
+  run_name: "celltowers"
   tracking_uri: https://cloud.deepmatrix.io/magic/
   tags: null
   # save_dir: "./mlruns"

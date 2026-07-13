@@ -1,0 +1,21 @@
+# @package paths
+
+defaults:
+  - default.yaml
+
+# path to data directory
+data_dir: /nfsshare-1/sid/pointcloud/IndusCellTower/datasets/4june2026_mapped_data
+
+# path to logging directory
+log_dir: ${paths.root_dir}/logs_celltowers_unfreeze_cnn_class_weights_ignored_noise/
+
+# path to output directory, created dynamically by hydra
+# path generation pattern is specified in `configs/hydra/default.yaml`
+# use it to store all files generated during the run, like ckpts and metrics
+output_dir: ${paths.log_dir}/output/
+
+# path to working directory
+work_dir: ${hydra:runtime.cwd}
+
+# path to pretrained CNN checkpoint
+pretrained_cnn_ckpt_path: ${paths.log_dir}/output/checkpoints/last-v2.ckpt

@@ -1,0 +1,55 @@
+# @package _global_
+
+defaults:
+  - /model/semantic/spt-3.yaml # SPT on 3 superpoint partition levels
+  - /model/semantic/_point_cnn.yaml # EZ-SP uses a CNN in the first stage
+  - /experiment/semantic/default_ezsp.yaml
+  - override /datamodule: semantic/celltowers_ezsp.yaml
+  - override /trainer: gpu.yaml
+  - override /paths: celltowers.yaml
+
+# all parameters below will be merged with parameters from default configurations set above
+# this allows you to overwrite only specified parameters
+
+trainer:
+  max_epochs: 200
+  log_every_n_steps: 50
+  check_val_every_n_epoch: 1  # validate every epoch: precise best-ckpt selection + usable early stopping (was 10)
+
+callbacks:
+  early_stopping:
+    patience: 20  # stop if val/miou stalls for 20 validation checks (=20 epochs here); was 500 (effectively off)
+
+model:
+  optimizer:
+    lr: 0.005
+    weight_decay: 1e-4
+
+  # SPT-128
+  _down_dim: [ 128, 128, 128, 128 ]
+  _up_dim: [ 128, 128, 128 ]
+  
+  criterion:
+    _target_: src.loss.focal.WeightedFocalLoss
+    gamma: 2
+
+  net:
+    no_ffn: True
+  
+  freeze_cnn: False  # fine-tune the pretrained partition CNN (repo default / standard EZ-SP recipe); was True
+
+  # Full inverse-frequency class weights (was 'sqrt') to upweight rare classes (RRU, microwave dish)
+  weighted_loss_smooth: null
+
+datamodule:
+  pretrained_cnn_ckpt_path: ${paths.pretrained_cnn_ckpt_path}
+  batch_size: 8
+
+logger:
+  mlflow:
+    experiment_name: "superpoint_transformer"
+    run_name: "celltowers_ezsp_updated"
+    tracking_uri: https://cloud.deepmatrix.io/magic/
+    tags: null
+    prefix: null
+    artifact_location: ${paths.log_dir}/train/runs
