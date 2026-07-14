@@ -104,9 +104,33 @@ class RAIL_DATA(BaseDataset):
         return len(CLASS_NAMES)
     
     def read_single_raw_cloud(self, raw_cloud_path):
-        return read_local_tile(raw_cloud_path, 
+        return read_local_tile(raw_cloud_path,
                                semantic=True,
                                remap=True)
+
+    def sanitized_read_single_raw_cloud(self, raw_cloud_path):
+        # With xy/pc_tiling, `_process_single_cloud` re-reads the same
+        # raw LAZ once per tile. Tiles of a given cloud are processed
+        # consecutively, so a single-slot cache spares the redundant
+        # reads. Safe because the tiling transforms `select` copies of
+        # the data rather than mutating it
+        if self.xy_tiling is None and self.pc_tiling is None:
+            return super().sanitized_read_single_raw_cloud(raw_cloud_path)
+        cached_path, cached_data = getattr(self, '_raw_read_cache', (None, None))
+        if cached_path == raw_cloud_path:
+            return cached_data
+        # Free the previous cloud before reading the next one, to avoid
+        # holding two full raw clouds in RAM at once
+        self._raw_read_cache = (None, None)
+        data = super().sanitized_read_single_raw_cloud(raw_cloud_path)
+        self._raw_read_cache = (raw_cloud_path, data)
+        return data
+
+    def process(self, verbose=False):
+        super().process(verbose=verbose)
+        # Do not keep the last raw cloud pinned in RAM after preprocessing
+        self._raw_read_cache = (None, None)
+
     @property
     def all_base_cloud_ids(self):
         return WINDOWS
