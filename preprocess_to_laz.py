@@ -56,6 +56,7 @@ from src.data import Data
 from src.datasets.dm_rail_config import ID2TRAINID
 from src.transforms import instantiate_datamodule_transforms
 from src.utils import init_config
+import time
 
 from export_recursive_tiles_laz import compute_tile_indices
 
@@ -169,10 +170,11 @@ def write_output_laz(
 def process_file(filepath, pre_transform, args):
     filepath = Path(filepath)
     print(f"\n=== {filepath} ===")
+    start = time.time()
     las = laspy.read(str(filepath))
     dims = set(las.point_format.dimension_names)
     num_points = len(las.points)
-    print(f"Read {num_points} points")
+    print(f"Read {num_points} points {time.time() - start:.1f}s, dims: {dims}")
 
     # Raw integer coordinates and source quantization, copied verbatim
     # to the output tiles
@@ -226,6 +228,7 @@ def process_file(filepath, pre_transform, args):
     id_offsets = {level: 0 for level in args.levels}
 
     for i, idx in enumerate(tiles):
+        start = time.time()
         out_path = args.output_dir / f"{stem}_tile_{i:0{zero_pad}d}.laz"
         if not single_file and args.skip_existing and out_path.exists():
             print(f"[{i + 1}/{num_tiles}] {out_path} exists, skipping "
@@ -282,7 +285,8 @@ def process_file(filepath, pre_transform, args):
                 merged_geof[name][idx] = values
             n_sp = {l: int(nag[l].num_nodes) for l in args.levels}
             print(f"[{i + 1}/{num_tiles}] tile done "
-                  f"({len(idx)} points, superpoints per level: {n_sp})")
+                  f"({len(idx)} points, superpoints per level: {n_sp})"
+                  f" {time.time() - start:.1f}s")
         else:
             write_output_laz(
                 out_path, scales, offsets,
@@ -293,13 +297,15 @@ def process_file(filepath, pre_transform, args):
                 cluster_fields, geof_fields)
             n_sp = {l: int(nag[l].num_nodes) for l in args.levels}
             print(f"[{i + 1}/{num_tiles}] {out_path} "
-                  f"({len(idx)} points, superpoints per level: {n_sp})")
+                  f"({len(idx)} points, superpoints per level: {n_sp})"
+                  f" {time.time() - start:.1f}s")
 
         del nag, data
         gc.collect()
         torch.cuda.empty_cache()
 
     if single_file:
+        start = time.time()
         print(f"Writing merged output {merged_path} ...")
         write_output_laz(
             merged_path, scales, offsets, X, Y, Z,
@@ -307,7 +313,7 @@ def process_file(filepath, pre_transform, args):
             merged_cluster, merged_geof)
         n_sp = {level: int(id_offsets[level]) for level in args.levels}
         print(f"{merged_path} ({num_points} points, superpoints per "
-              f"level: {n_sp})")
+              f"level: {n_sp}) {time.time() - start:.1f}s")
 
 
 def build_parser():
