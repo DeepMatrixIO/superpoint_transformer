@@ -136,19 +136,37 @@ def write_results_to_laz(
     super_index_raw_to_level0 = data.sub.to_super_index()
 
     for name in extra_dims:
-        attr = data[name][super_index_raw_to_level0]
-        if attr is None:
+        if data[name] is None:
             print(f"Extra dimension {name} not found in data")
             continue
-        values = attr.cpu().numpy().squeeze()
-        las.add_extra_dim(laspy.ExtraBytesParams(name=name, type=np.float32))
-        print(f"{name} before shape: {data[name].shape}, after shape: {values.shape}")
-        las[name] = values.astype(np.float32)
+        attr = data[name][super_index_raw_to_level0]
+        values = attr.cpu().numpy().squeeze().astype(np.float64)
+
+        # Quantize to a scaled uint16 extra dimension instead of float32.
+        # The geometric features have a small dynamic range, so this is
+        # near-lossless yet halves the per-point width (4->2 bytes) and,
+        # crucially, removes the high-entropy float mantissa that makes
+        # LAZ compression of raw floats ineffective.
+        vmin = float(values.min())
+        vmax = float(values.max())
+        scale = max((vmax - vmin) / 65535.0, 1e-9)
+        las.add_extra_dim(laspy.ExtraBytesParams(
+            name=name,
+            type=np.uint16,
+            scales=np.array([scale]),
+            offsets=np.array([vmin])))
+        print(f"{name} before shape: {data[name].shape}, after shape: {values.shape} "
+              f"(range [{vmin:.4f}, {vmax:.4f}], scale {scale:.2e})")
+        las[name] = values
 
     if output_path is not None:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         # output_path = output_path.with_suffix('with_results.laz')
+        if output_path.suffix.lower() != ".laz":
+            print(f"WARNING: output '{output_path.name}' is not '.laz' -- "
+                  f"it will be written UNCOMPRESSED. Use a .laz extension to "
+                  f"enable LAZ compression.")
     las.write(str(output_path))
     print(f"Wrote {las.header.point_count} points to {output_path}")
 
