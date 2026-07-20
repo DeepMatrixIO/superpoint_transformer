@@ -1,0 +1,37 @@
+# @package _global_
+
+# CutPursuit (classic SPT) variant for the Celltowers dataset. Unlike
+# `celltowers_ezsp.yaml`, the hierarchical partition is produced by
+# `CutPursuitPartition` inside the datamodule `pre_transform`, so no
+# learned partition CNN / checkpoint is required.
+#
+# to execute this experiment run:
+# python train.py experiment=semantic/celltowers
+
+defaults:
+  - override /datamodule: semantic/celltowers.yaml
+  - override /model: semantic/spt-3.yaml
+  - override /trainer: gpu.yaml
+
+# all parameters below will be merged with parameters from default configurations set above
+# this allows you to overwrite only specified parameters
+
+trainer:
+  max_epochs: 200
+
+model:
+  optimizer:
+    lr: 0.01
+    weight_decay: 1e-4
+
+  _down_dim: [ 128, 128, 128, 128 ]
+  _up_dim: [ 128, 128, 128 ]
+
+  net:
+    no_ffn: False
+    down_ffn_ratio: 1
+
+logger:
+  wandb:
+    project: "spt_celltowers"
+    name: "SPT-128"

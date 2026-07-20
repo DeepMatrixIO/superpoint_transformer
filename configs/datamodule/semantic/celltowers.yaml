@@ -18,7 +18,7 @@ pc_tiling: null
 
 # point features used for the partition
 partition_hf:
-  - 'hsv'
+  - 'rgb'
   - 'linearity'
   - 'planarity'
   - 'scattering'
@@ -27,7 +27,7 @@ partition_hf:
 
 # point features used for training
 point_hf:
-  - 'hsv'
+  - 'rgb'
   - 'linearity'
   - 'planarity'
   - 'scattering'
