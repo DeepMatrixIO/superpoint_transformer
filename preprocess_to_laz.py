@@ -45,17 +45,19 @@ Examples:
 
 import argparse
 import gc
+import importlib
 from pathlib import Path
 
+import hydra
 import laspy
 import numpy as np
 import torch
 from torch_geometric.transforms import Compose
 
 from src.data import Data
-from src.datasets.dm_rail_config import ID2TRAINID
 from src.transforms import instantiate_datamodule_transforms
 from src.utils import init_config
+from src.utils.color import to_float_rgb
 import time
 
 from export_recursive_tiles_laz import compute_tile_indices
@@ -64,21 +66,48 @@ from export_recursive_tiles_laz import compute_tile_indices
 GEOF_DIMS = ['linearity', 'verticality', 'planarity', 'scattering', 'elevation']
 
 
+def resolve_id2trainid(cfg):
+    """Return the `ID2TRAINID` label mapping of the dataset targeted by
+    the resolved config's datamodule.
+
+    The mapping must match the datamodule's `num_classes` (which drives
+    the `y`-histogram size in `GridSampling3D`): applying a table from a
+    different dataset produces train IDs outside `[0, num_classes]` and
+    crashes the histogram with a CUDA index-out-of-bounds. Rather than
+    hardcoding one dataset's table, we look it up from the datamodule's
+    `_DATASET_CLASS` module so the same script works for any experiment.
+    """
+    dm_cls = hydra.utils.get_class(cfg.datamodule._target_)
+    dataset_cls = getattr(dm_cls, '_DATASET_CLASS', None)
+    if dataset_cls is None:
+        raise RuntimeError(
+            f"Cannot resolve the dataset class for datamodule "
+            f"{cfg.datamodule._target_}: no `_DATASET_CLASS` attribute.")
+    module = importlib.import_module(dataset_cls.__module__)
+    if not hasattr(module, 'ID2TRAINID'):
+        raise RuntimeError(
+            f"Dataset module '{dataset_cls.__module__}' does not define "
+            f"`ID2TRAINID`; cannot remap raw LAS classes to train IDs.")
+    return np.asarray(module.ID2TRAINID)
+
+
 def load_pre_transform(experiment, overrides, full_pipeline=False):
     """Instantiate the datamodule's `pre_transform` pipeline from the
-    Hydra config. Unless `full_pipeline`, the pipeline is truncated
-    right after `CutPursuitPartition`: the subsequent transforms
-    (SegmentFeatures, RadiusHorizontalGraph, ...) only build the
-    superpoint graph used for training and do not affect cluster
-    assignments nor point-wise geometric features.
+    Hydra config, along with the dataset's `ID2TRAINID` label mapping.
+    Unless `full_pipeline`, the pipeline is truncated right after
+    `CutPursuitPartition`: the subsequent transforms (SegmentFeatures,
+    RadiusHorizontalGraph, ...) only build the superpoint graph used for
+    training and do not affect cluster assignments nor point-wise
+    geometric features.
     """
     cfg = init_config(
         "train.yaml", overrides=[f"experiment={experiment}"] + list(overrides))
     transforms_dict = instantiate_datamodule_transforms(cfg.datamodule)
     pre_transform = transforms_dict['pre_transform']
+    id2trainid = resolve_id2trainid(cfg)
 
     if full_pipeline:
-        return pre_transform
+        return pre_transform, id2trainid
 
     names = [t.__class__.__name__ for t in pre_transform.transforms]
     partition_names = [
@@ -86,15 +115,15 @@ def load_pre_transform(experiment, overrides, full_pipeline=False):
     if not partition_names:
         print("WARNING: no partition transform found in pre_transform, "
               "running the full pipeline")
-        return pre_transform
+        return pre_transform, id2trainid
     i = names.index(partition_names[0])
-    return Compose(pre_transform.transforms[:i + 1])
+    return Compose(pre_transform.transforms[:i + 1]), id2trainid
 
 
-def build_tile_data(pos, intensity, y, max_intensity):
+def build_tile_data(pos, intensity, y, max_intensity, id2trainid, rgb=None):
     """Build the input `Data` for one tile, mimicking what the dataset
-    reader produces: local float32 positions, [0, 1] intensity and
-    train-ID semantic labels.
+    reader produces: local float32 positions, [0, 1] intensity, [0, 1]
+    RGB colors and train-ID semantic labels.
     """
     data = Data()
     pos_offset = pos.min(dim=0).values
@@ -104,11 +133,18 @@ def build_tile_data(pos, intensity, y, max_intensity):
         data.intensity = torch.from_numpy(
             intensity.astype(np.float32)).clip(min=0, max=max_intensity) \
             / max_intensity
+    if rgb is not None:
+        # Match the dataset readers: uint16 color in [0, 65535] -> [0, 1].
+        # Needed when 'rgb'/'hsv' are part of the datamodule's point/
+        # partition features (e.g. celltowers).
+        data.rgb = to_float_rgb(torch.stack([
+            torch.from_numpy(c.astype(np.float32) / 65535) for c in rgb],
+            dim=-1))
     if y is not None:
         # Clamp before remapping so out-of-range LAS classes fall in the
         # 'ignored' bucket instead of crashing the lookup
-        y = np.minimum(y.astype(np.int64), len(ID2TRAINID) - 1)
-        data.y = torch.from_numpy(ID2TRAINID)[torch.from_numpy(y)]
+        y = np.minimum(y.astype(np.int64), len(id2trainid) - 1)
+        data.y = torch.from_numpy(id2trainid)[torch.from_numpy(y)]
     return data
 
 
@@ -167,7 +203,7 @@ def write_output_laz(
     las.write(str(path))
 
 
-def process_file(filepath, pre_transform, args):
+def process_file(filepath, pre_transform, id2trainid, args):
     filepath = Path(filepath)
     print(f"\n=== {filepath} ===")
     start = time.time()
@@ -243,7 +279,9 @@ def process_file(filepath, pre_transform, args):
             pos[idx],
             intensity[idx] if intensity is not None else None,
             classification[idx] if classification is not None else None,
-            args.max_intensity)
+            args.max_intensity,
+            id2trainid,
+            rgb=tuple(c[idx] for c in rgb) if rgb is not None else None)
         nag = pre_transform(data)
 
         max_level = nag.num_levels - 1
@@ -390,7 +428,7 @@ def main():
         if not Path(f).exists():
             raise FileNotFoundError(f"Input file does not exist: {f}")
 
-    pre_transform = load_pre_transform(
+    pre_transform, id2trainid = load_pre_transform(
         args.experiment, args.overrides,
         full_pipeline=args.full_pre_transform)
     print("Loaded pre_transform:")
@@ -398,7 +436,7 @@ def main():
         print(f"  - {t.__class__.__name__}")
 
     for f in args.input:
-        process_file(f, pre_transform, args)
+        process_file(f, pre_transform, id2trainid, args)
 
 
 if __name__ == "__main__":
