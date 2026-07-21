@@ -18,6 +18,13 @@ one output LAZ per tile — or one merged LAZ per input file with
 - One ``cluster`` extra dim (uint32) per requested partition level maps
   each raw point to its superpoint. With a single level (default), the
   field is named ``cluster``; with several, ``cluster_level<L>``.
+- With --cluster, an extra ``instance`` dim (uint32) additionally groups
+  the superpoints into object-instance-like clusters. This is an
+  unsupervised, model-free step: adjacent superpoints (edges of the
+  partition's reduced graph) are merged when their mean geometric
+  features are similar enough (see `cluster_superpoints`). A superpoint
+  is only a homogeneous patch, so this recovers coarser, object-scale
+  groups on top of the raw partition.
 - Unless --no-geof, the per-point geometric features (linearity,
   verticality, planarity, scattering, elevation) are written as scaled
   uint16 extra dims (near-lossless, LAZ-friendly), as in predict.py.
@@ -26,32 +33,46 @@ Cluster IDs are offset across tiles by default, so they are unique
 across all tiles of one input file (use --per-tile-ids to disable).
 
 The preprocessing itself is configured through Hydra: pick the
-experiment with --experiment and tweak any datamodule parameter (voxel
-size, regularization, ...) with --overrides.
+experiment with the ``experiment`` key and tweak any datamodule
+parameter (voxel size, regularization, ...) with ``overrides``.
 
-Examples:
-    # Level-1 superpoints, 64 tiles per route, dm_rails preprocessing
-    python preprocess_to_laz.py \
-        --input downloads/Rail_Routes/*.laz \
-        --output-dir downloads/Rail_Routes/clusters
+All run parameters are read from a single JSON config file, so each
+experiment keeps its own reproducible config next to its data instead
+of a long shell command. Only ``input`` and ``output_dir`` are
+required; every other key falls back to the default listed in
+`CONFIG_DEFAULTS`. ``input`` accepts a single path or a list, and each
+entry may be a glob pattern (expanded here, so quoting in the shell is
+unnecessary).
 
-    # All three partition levels, coarser voxel, 32 tiles
-    python preprocess_to_laz.py \
-        --input downloads/Rail_Routes/Rail_Lenox_to_Chamblee_utm.laz \
-        --output-dir downloads/Rail_Routes/clusters \
-        --steps 5 --levels 1 2 3 \
-        --overrides datamodule.voxel=0.35
+Usage:
+    python preprocess_to_laz.py <config.json>
+
+Example config (configs/preprocess_to_laz/rail_routes.json):
+    {
+        "input": "downloads/Rail_Routes/*.laz",
+        "output_dir": "downloads/Rail_Routes/clusters",
+        "steps": 5,
+        "levels": [1, 2, 3],
+        "cluster": true,
+        "cluster_threshold": 1.0,
+        "cluster_min_size": 100,
+        "experiment": "semantic/dm_rails",
+        "overrides": ["datamodule.voxel=0.35"]
+    }
 """
 
 import argparse
 import gc
+import glob
 import importlib
+import json
 from pathlib import Path
 
 import hydra
 import laspy
 import numpy as np
 import torch
+from torch_scatter import scatter_mean
 from torch_geometric.transforms import Compose
 
 from src.data import Data
@@ -158,6 +179,127 @@ def raw_to_level_index(nag, level):
     return idx.cpu().numpy().astype(np.uint32)
 
 
+def cluster_superpoints(
+        nag, level, feature_keys, threshold, spatial_weight, min_size):
+    """Group level-`level` superpoints into object-instance-like clusters
+    by unsupervised, feature-gated region merging on the superpoint
+    adjacency graph.
+
+    A superpoint is an intentional over-segmentation (one homogeneous
+    surface patch), not an object. To recover instances without any
+    trained model, we merge *adjacent* superpoints — connected by an edge
+    of `nag[level].edge_index`, the reduced graph the partition already
+    produces — when they are similar enough:
+
+      dissimilarity(i, j) = ||f_i - f_j||               # feature distance
+                          + spatial_weight * d(i, j)/s  # spatial distance
+
+    where `f` is the per-superpoint mean of the level-0 geometric
+    features (standardized per feature so each contributes comparably),
+    `d` is the centroid distance and `s` its median over all edges.
+    Because feature distances dominate (keep `spatial_weight` small),
+    geometric-feature similarity drives the merging while the adjacency
+    requirement keeps every cluster spatially connected — so, e.g., a
+    pole's superpoints merge together but the pole-to-ground edge is cut
+    by the large verticality/elevation gap.
+
+    Edges with dissimilarity <= `threshold` are kept; the connected
+    components of the kept graph are the clusters. Components smaller than
+    `min_size` level-0 points are then absorbed into their most similar
+    neighbor (single ascending pass over the remaining, cut edges).
+
+    Larger `threshold` -> fewer, larger clusters. Clustering is per-tile:
+    an instance never spans two tiles.
+
+    Returns `(labels, n_clusters)` with one cluster id per superpoint.
+    """
+    n = int(nag[level].num_nodes)
+    if n == 0:
+        return np.zeros(0, np.uint32), 0
+
+    # Per-superpoint feature vector: the mean of the level-0 point
+    # features over each superpoint. We read these from level 0 (rather
+    # than nag[level]'s own segment features) because the level-0 point
+    # features are always computed, whatever the SegmentFeatures config.
+    super_index = nag.get_super_index(level)
+    feats = []
+    for key in feature_keys:
+        f = getattr(nag[0], key, None)
+        if f is None:
+            print(f"  clustering: level-0 feature '{key}' not found, skipping")
+            continue
+        f = f.float().view(nag[0].num_nodes, -1)
+        feats.append(scatter_mean(f, super_index.to(f.device), dim=0))
+    if not feats:
+        raise ValueError(
+            "No usable feature for superpoint clustering; check "
+            "--cluster-features against the level-0 point features")
+    F = torch.cat(feats, dim=1).cpu().numpy().astype(np.float64)  # [n, D]
+
+    # Standardize each feature so all weigh in comparably (the geometric
+    # features live in [0, 1] while elevation is in meters)
+    std = F.std(axis=0)
+    std[std < 1e-6] = 1.0
+    F = (F - F.mean(axis=0)) / std
+
+    pos = nag[level].pos.cpu().numpy().astype(np.float64)  # [n, 3]
+
+    # Undirected superpoint edges, self-loops removed
+    ei = nag[level].edge_index.cpu().numpy()
+    src, dst = ei[0], ei[1]
+    keep_edge = src != dst
+    src, dst = src[keep_edge], dst[keep_edge]
+
+    # Feature-dominated edge dissimilarity
+    feat_d = np.linalg.norm(F[src] - F[dst], axis=1)
+    spat_d = np.linalg.norm(pos[src] - pos[dst], axis=1)
+    scale = np.median(spat_d) if spat_d.size else 1.0
+    scale = scale if scale > 0 else 1.0
+    w = feat_d + spatial_weight * spat_d / scale
+
+    # Union-find. `size` counts level-0 points so `min_size` is expressed
+    # in points, consistent with the partition's `cutoff`.
+    parent = np.arange(n)
+    node_size = getattr(nag[level], 'node_size', None)
+    size = node_size.cpu().numpy().astype(np.int64).reshape(-1) \
+        if node_size is not None else np.ones(n, np.int64)
+
+    def find(x):
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            parent[x], x = root, parent[x]
+        return root
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return
+        if size[ra] < size[rb]:
+            ra, rb = rb, ra
+        parent[rb] = ra
+        size[ra] += size[rb]
+
+    # Merge along kept edges (dissimilarity below the threshold)
+    order = np.argsort(w, kind='stable')
+    below = w[order] <= threshold
+    for e in order[below]:
+        union(int(src[e]), int(dst[e]))
+
+    # Absorb under-sized components into their weakest (most similar)
+    # remaining boundary edge, smallest dissimilarity first
+    if min_size > 1:
+        for e in order[~below]:
+            i, j = find(int(src[e])), find(int(dst[e]))
+            if i != j and (size[i] < min_size or size[j] < min_size):
+                union(i, j)
+
+    roots = np.fromiter((find(i) for i in range(n)), dtype=np.int64, count=n)
+    _, labels = np.unique(roots, return_inverse=True)
+    return labels.astype(np.uint32), int(labels.max()) + 1
+
+
 def write_output_laz(
         path, header_scales, header_offsets, X, Y, Z, intensity,
         classification, rgb, cluster_fields, geof_fields):
@@ -234,7 +376,9 @@ def process_file(filepath, pre_transform, id2trainid, args):
 
     num_tiles = 2 ** args.steps
     print(f"Computing {num_tiles} tiles (steps={args.steps}) ...")
+    start = time.time()
     tiles = compute_tile_indices(pos, args.steps)
+    print(f"Time taken: {time.time()-start} seconds")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     zero_pad = len(str(num_tiles - 1))
@@ -259,9 +403,9 @@ def process_file(filepath, pre_transform, id2trainid, args):
         merged_cluster = {}
         merged_geof = {}
 
-    # Running per-level offsets making cluster IDs unique across all
-    # tiles of this file
-    id_offsets = {level: 0 for level in args.levels}
+    # Running per-field offsets making cluster/instance IDs unique
+    # across all tiles of this file
+    id_offsets = {}
 
     for i, idx in enumerate(tiles):
         start = time.time()
@@ -290,16 +434,38 @@ def process_file(filepath, pre_transform, id2trainid, args):
             raise ValueError(
                 f"Requested partition level(s) {bad} but the NAG only has "
                 f"levels 1..{max_level}")
+        if args.cluster and not 1 <= args.cluster_level <= max_level:
+            raise ValueError(
+                f"--cluster-level {args.cluster_level} is out of the NAG's "
+                f"levels 1..{max_level}")
 
+        # Per-point superpoint index for each requested level, plus,
+        # optionally, the merged object-instance id from clustering the
+        # superpoints. `field_num_ids` is the number of distinct ids in
+        # the tile, used to keep ids unique across tiles.
         cluster_fields = {}
+        field_num_ids = {}
         for level in args.levels:
             name = "cluster" if len(args.levels) == 1 \
                 else f"cluster_level{level}"
-            values = raw_to_level_index(nag, level)
-            if not per_tile_ids:
-                values = values + np.uint32(id_offsets[level])
-                id_offsets[level] += nag[level].num_nodes
-            cluster_fields[name] = values
+            cluster_fields[name] = raw_to_level_index(nag, level)
+            field_num_ids[name] = int(nag[level].num_nodes)
+
+        n_inst = None
+        if args.cluster:
+            sp_labels, n_inst = cluster_superpoints(
+                nag, args.cluster_level, args.cluster_features,
+                args.cluster_threshold, args.cluster_spatial_weight,
+                args.cluster_min_size)
+            raw_sp = raw_to_level_index(nag, args.cluster_level)
+            cluster_fields[args.instance_field] = sp_labels[raw_sp]
+            field_num_ids[args.instance_field] = n_inst
+
+        if not per_tile_ids:
+            for name in cluster_fields:
+                off = id_offsets.get(name, 0)
+                cluster_fields[name] = cluster_fields[name] + np.uint32(off)
+                id_offsets[name] = off + field_num_ids[name]
 
         geof_fields = {}
         if not args.no_geof:
@@ -322,9 +488,10 @@ def process_file(filepath, pre_transform, id2trainid, args):
                     merged_geof[name] = np.zeros(num_points, np.float32)
                 merged_geof[name][idx] = values
             n_sp = {l: int(nag[l].num_nodes) for l in args.levels}
+            inst = f", instances: {n_inst}" if n_inst is not None else ""
             print(f"[{i + 1}/{num_tiles}] tile done "
-                  f"({len(idx)} points, superpoints per level: {n_sp})"
-                  f" {time.time() - start:.1f}s")
+                  f"({len(idx)} points, superpoints per level: {n_sp}"
+                  f"{inst}) {time.time() - start:.1f}s")
         else:
             write_output_laz(
                 out_path, scales, offsets,
@@ -334,9 +501,10 @@ def process_file(filepath, pre_transform, id2trainid, args):
                 tuple(c[idx] for c in rgb) if rgb is not None else None,
                 cluster_fields, geof_fields)
             n_sp = {l: int(nag[l].num_nodes) for l in args.levels}
+            inst = f", instances: {n_inst}" if n_inst is not None else ""
             print(f"[{i + 1}/{num_tiles}] {out_path} "
-                  f"({len(idx)} points, superpoints per level: {n_sp})"
-                  f" {time.time() - start:.1f}s")
+                  f"({len(idx)} points, superpoints per level: {n_sp}"
+                  f"{inst}) {time.time() - start:.1f}s")
 
         del nag, data
         gc.collect()
@@ -349,81 +517,141 @@ def process_file(filepath, pre_transform, id2trainid, args):
             merged_path, scales, offsets, X, Y, Z,
             intensity, classification, rgb,
             merged_cluster, merged_geof)
-        n_sp = {level: int(id_offsets[level]) for level in args.levels}
-        print(f"{merged_path} ({num_points} points, superpoints per "
-              f"level: {n_sp}) {time.time() - start:.1f}s")
+        print(f"{merged_path} ({num_points} points, total ids per field: "
+              f"{ {k: int(v) for k, v in id_offsets.items()} }) "
+              f"{time.time() - start:.1f}s")
 
 
-def build_parser():
-    parser = argparse.ArgumentParser(
-        description="Preprocess LAS/LAZ clouds with the SPT pre_transform "
-                    "and export LAZ tiles with per-point superpoint "
-                    "('cluster') IDs.")
-    parser.add_argument(
-        "--input", required=True, type=Path, nargs="+",
-        help="Input LAS/LAZ file(s).")
-    parser.add_argument(
-        "--output-dir", required=True, type=Path,
-        help="Output directory for the tile LAZ files.")
-    parser.add_argument(
-        "--steps", default=6, type=int,
-        help="Recursive tiling steps: 2**steps tiles per input file "
-             "(default: 6, i.e. 64 tiles, matching dm_rails pc_tiling). "
-             "Use 0 to process a whole file in one go (may OOM on large "
-             "clouds).")
-    parser.add_argument(
-        "--levels", default=[1], type=int, nargs="+",
-        help="Partition level(s) to export (default: 1, the primary "
-             "level used for training). With a single level the field "
-             "is named 'cluster', otherwise 'cluster_level<L>'.")
-    parser.add_argument(
-        "--experiment", default="semantic/dm_rails",
-        help="Hydra experiment config providing the datamodule "
-             "pre_transform (default: semantic/dm_rails).")
-    parser.add_argument(
-        "--overrides", default=[], nargs="*",
-        help="Extra Hydra overrides, e.g. datamodule.voxel=0.35 "
-             "'datamodule.pcp_regularization=[0.1,0.2,0.6]'.")
-    parser.add_argument(
-        "--no-geof", action="store_true",
-        help="Do not write the geometric feature extra dims "
-             f"({', '.join(GEOF_DIMS)}).")
-    parser.add_argument(
-        "--full-pre-transform", action="store_true",
-        help="Run the complete pre_transform pipeline instead of "
-             "stopping after the partition transform (slower, no effect "
-             "on the exported fields).")
-    parser.add_argument(
-        "--single-file", action="store_true",
-        help="Write one merged LAZ per input file "
-             "('<stem>_clusters.laz', original point order) instead of "
-             "per-tile files. Tiling is still used internally for "
-             "memory; cluster IDs are always globally offset. Needs "
-             "enough RAM to buffer the whole cloud plus its extra dims.")
-    parser.add_argument(
-        "--per-tile-ids", action="store_true",
-        help="Restart cluster IDs at 0 in every tile instead of "
-             "offsetting them to be unique across all tiles of a file.")
-    parser.add_argument(
-        "--skip-existing", action="store_true",
-        help="Skip outputs that already exist. For per-tile outputs "
-             "this is only consistent with --per-tile-ids (with global "
-             "IDs, skipping changes the offsets of subsequent tiles); "
-             "with --single-file it skips whole input files.")
-    parser.add_argument(
-        "--max-intensity", default=65535, type=float,
-        help="Clip value used to normalize intensity to [0, 1] "
-             "(default: 65535).")
-    return parser
+# Every run parameter with its default value. Keys map one-to-one to
+# the attributes `process_file`/`main` read off `args`. Only `input`
+# and `output_dir` are required (their default `None` means "must be
+# set in the JSON config"); everything else is optional.
+#
+#   input                  : str or [str] of input LAS/LAZ path(s); each
+#                            entry may be a glob pattern.
+#   output_dir             : output directory for the LAZ files.
+#   steps                  : recursive tiling steps -> 2**steps tiles per
+#                            input file (6 = 64 tiles, matching dm_rails
+#                            pc_tiling). 0 processes a whole file at once
+#                            (may OOM on large clouds).
+#   levels                 : partition level(s) to export. A single level
+#                            is named 'cluster', otherwise 'cluster_level<L>'.
+#   cluster                : also cluster superpoints into object-instance
+#                            -like groups (unsupervised) into `instance_field`.
+#   cluster_level          : partition level whose superpoints are clustered.
+#   cluster_features       : level-0 point features used for the clustering
+#                            similarity.
+#   cluster_threshold      : max dissimilarity for two adjacent superpoints
+#                            to be merged (larger -> fewer, larger instances).
+#   cluster_spatial_weight : weight of the centroid distance in the merge
+#                            dissimilarity (keep < 1 so features have priority).
+#   cluster_min_size       : instances smaller than this many level-0 points
+#                            are merged into their most similar neighbor.
+#   instance_field         : name of the extra dim holding the instance ids.
+#   experiment             : Hydra experiment config providing the datamodule
+#                            pre_transform.
+#   overrides              : extra Hydra overrides, e.g.
+#                            ["datamodule.voxel=0.35"].
+#   no_geof                : do not write the geometric feature extra dims.
+#   full_pre_transform     : run the complete pre_transform pipeline instead
+#                            of stopping after the partition transform.
+#   single_file            : write one merged LAZ per input file instead of
+#                            per-tile files (cluster IDs always globally offset).
+#   per_tile_ids           : restart cluster IDs at 0 in every tile.
+#   skip_existing          : skip outputs that already exist.
+#   max_intensity          : clip value used to normalize intensity to [0, 1].
+CONFIG_DEFAULTS = {
+    "input": None,
+    "output_dir": None,
+    "steps": 6,
+    "levels": [1],
+    "cluster": False,
+    "cluster_level": 1,
+    "cluster_features": GEOF_DIMS,
+    "cluster_threshold": 1.0,
+    "cluster_spatial_weight": 0.3,
+    "cluster_min_size": 100,
+    "instance_field": "instance",
+    "experiment": "semantic/dm_rails",
+    "overrides": [],
+    "no_geof": False,
+    "full_pre_transform": False,
+    "single_file": False,
+    "per_tile_ids": False,
+    "skip_existing": False,
+    "max_intensity": 65535,
+}
+
+
+def load_run_config(config_path):
+    """Read the run parameters from a JSON file and return them as an
+    `argparse.Namespace`, so `process_file`/`main` can keep reading them
+    off `args.<name>`. Unknown keys are rejected (typo guard) and missing
+    keys fall back to `CONFIG_DEFAULTS`.
+    """
+    config_path = Path(config_path)
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config file does not exist: {config_path}")
+    with open(config_path) as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"Config file {config_path} must contain a JSON object, got "
+            f"{type(raw).__name__}.")
+
+    unknown = set(raw) - set(CONFIG_DEFAULTS)
+    if unknown:
+        raise ValueError(
+            f"Unknown config key(s) {sorted(unknown)} in {config_path}. "
+            f"Valid keys: {sorted(CONFIG_DEFAULTS)}.")
+
+    cfg = dict(CONFIG_DEFAULTS)
+    cfg.update(raw)
+
+    for key in ("input", "output_dir"):
+        if cfg[key] is None:
+            raise ValueError(f"Config key '{key}' is required in {config_path}.")
+
+    # `input` may be a single path/glob or a list of them; expand globs
+    # here so shell quoting is not needed
+    patterns = cfg["input"]
+    if isinstance(patterns, str):
+        patterns = [patterns]
+    inputs = []
+    for pattern in patterns:
+        matches = sorted(glob.glob(str(pattern)))
+        if matches:
+            inputs.extend(Path(m) for m in matches)
+        else:
+            # Not a glob (or matched nothing): keep as-is so the missing
+            # -file error below points at the intended path
+            inputs.append(Path(pattern))
+    cfg["input"] = inputs
+    cfg["output_dir"] = Path(cfg["output_dir"])
+
+    return argparse.Namespace(**cfg)
 
 
 def main():
-    args = build_parser().parse_args()
+    parser = argparse.ArgumentParser(
+        description="Preprocess LAS/LAZ clouds with the SPT pre_transform "
+                    "and export LAZ tiles with per-point superpoint "
+                    "('cluster') IDs. All run parameters are read from a "
+                    "JSON config file (see CONFIG_DEFAULTS).")
+    parser.add_argument(
+        "config", type=Path,
+        help="JSON config file with the run parameters. Required keys: "
+             "'input' and 'output_dir'; all others fall back to their "
+             "defaults.")
+    args = load_run_config(parser.parse_args().config)
+
     if args.steps < 0:
-        raise ValueError("`--steps` must be >= 0.")
+        raise ValueError("`steps` must be >= 0.")
     if any(l < 1 for l in args.levels):
-        raise ValueError("`--levels` must all be >= 1 (level 0 is the "
+        raise ValueError("`levels` must all be >= 1 (level 0 is the "
                          "voxel level, not a superpoint level).")
+    if not args.input:
+        raise ValueError("`input` did not resolve to any file.")
     for f in args.input:
         if not Path(f).exists():
             raise FileNotFoundError(f"Input file does not exist: {f}")

@@ -1,0 +1,12 @@
+{
+    "input": "/nfsshare-2/swarup/downloads/Rail_Routes/Rail_Ashby_to_Bankhead_Rail_Ashby_to_Holmes_utm.laz",
+    "output_dir": "/nfsshare-2/swarup/downloads/Rail_Routes/Rail_Ashby_level3_instance",
+    "steps": 5,
+    "levels": [1, 2, 3],
+    "cluster": true,
+    "cluster_level":3,
+    "cluster_threshold": 1.0,
+    "cluster_min_size": 100,
+    "experiment": "semantic/dm_rails",
+    "overrides": ["datamodule.voxel=0.15"]
+}
