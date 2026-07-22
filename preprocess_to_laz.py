@@ -114,21 +114,25 @@ def resolve_id2trainid(cfg):
 
 def load_pre_transform(experiment, overrides, full_pipeline=False):
     """Instantiate the datamodule's `pre_transform` pipeline from the
-    Hydra config, along with the dataset's `ID2TRAINID` label mapping.
-    Unless `full_pipeline`, the pipeline is truncated right after
-    `CutPursuitPartition`: the subsequent transforms (SegmentFeatures,
-    RadiusHorizontalGraph, ...) only build the superpoint graph used for
-    training and do not affect cluster assignments nor point-wise
-    geometric features.
+    Hydra config, along with the dataset's `ID2TRAINID` label mapping and
+    its `num_classes`. Unless `full_pipeline`, the pipeline is truncated
+    right after `CutPursuitPartition`: the subsequent transforms
+    (SegmentFeatures, RadiusHorizontalGraph, ...) only build the
+    superpoint graph used for training and do not affect cluster
+    assignments nor point-wise geometric features.
     """
     cfg = init_config(
         "train.yaml", overrides=[f"experiment={experiment}"] + list(overrides))
     transforms_dict = instantiate_datamodule_transforms(cfg.datamodule)
     pre_transform = transforms_dict['pre_transform']
     id2trainid = resolve_id2trainid(cfg)
+    # `num_classes` drives the `y`-histogram size in `GridSampling3D`;
+    # read it from the datamodule config so label sanitization stays
+    # dataset-agnostic (see `build_tile_data`).
+    num_classes = int(cfg.datamodule.num_classes)
 
     if full_pipeline:
-        return pre_transform, id2trainid
+        return pre_transform, id2trainid, num_classes
 
     names = [t.__class__.__name__ for t in pre_transform.transforms]
     partition_names = [
@@ -136,12 +140,13 @@ def load_pre_transform(experiment, overrides, full_pipeline=False):
     if not partition_names:
         print("WARNING: no partition transform found in pre_transform, "
               "running the full pipeline")
-        return pre_transform, id2trainid
+        return pre_transform, id2trainid, num_classes
     i = names.index(partition_names[0])
-    return Compose(pre_transform.transforms[:i + 1]), id2trainid
+    return Compose(pre_transform.transforms[:i + 1]), id2trainid, num_classes
 
 
-def build_tile_data(pos, intensity, y, max_intensity, id2trainid, rgb=None):
+def build_tile_data(
+        pos, intensity, y, max_intensity, id2trainid, num_classes, rgb=None):
     """Build the input `Data` for one tile, mimicking what the dataset
     reader produces: local float32 positions, [0, 1] intensity, [0, 1]
     RGB colors and train-ID semantic labels.
@@ -166,6 +171,14 @@ def build_tile_data(pos, intensity, y, max_intensity, id2trainid, rgb=None):
         # 'ignored' bucket instead of crashing the lookup
         y = np.minimum(y.astype(np.int64), len(id2trainid) - 1)
         data.y = torch.from_numpy(id2trainid)[torch.from_numpy(y)]
+        # Sanitize void labels the same way the dataset readers do in
+        # `base.py:sanitized_read_single_raw_cloud`. Datasets like
+        # KITTI-360 map many raw classes to the ignore label (-1); left
+        # as-is, these negatives crash the `y`-histogram voting in
+        # `GridSampling3D` ("Mean aggregation only supports positive
+        # integers"). By convention valid train IDs are [0, num_classes-1]
+        # and void is folded into the last `num_classes` bin.
+        data.y[(data.y < 0) | (data.y > num_classes)] = num_classes
     return data
 
 
@@ -345,7 +358,7 @@ def write_output_laz(
     las.write(str(path))
 
 
-def process_file(filepath, pre_transform, id2trainid, args):
+def process_file(filepath, pre_transform, id2trainid, num_classes, args):
     filepath = Path(filepath)
     print(f"\n=== {filepath} ===")
     start = time.time()
@@ -425,6 +438,7 @@ def process_file(filepath, pre_transform, id2trainid, args):
             classification[idx] if classification is not None else None,
             args.max_intensity,
             id2trainid,
+            num_classes,
             rgb=tuple(c[idx] for c in rgb) if rgb is not None else None)
         nag = pre_transform(data)
 
@@ -656,7 +670,7 @@ def main():
         if not Path(f).exists():
             raise FileNotFoundError(f"Input file does not exist: {f}")
 
-    pre_transform, id2trainid = load_pre_transform(
+    pre_transform, id2trainid, num_classes = load_pre_transform(
         args.experiment, args.overrides,
         full_pipeline=args.full_pre_transform)
     print("Loaded pre_transform:")
@@ -664,7 +678,7 @@ def main():
         print(f"  - {t.__class__.__name__}")
 
     for f in args.input:
-        process_file(f, pre_transform, id2trainid, args)
+        process_file(f, pre_transform, id2trainid, num_classes, args)
 
 
 if __name__ == "__main__":
