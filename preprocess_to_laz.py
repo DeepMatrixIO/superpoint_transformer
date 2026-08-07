@@ -53,7 +53,7 @@ import torch
 from torch_geometric.transforms import Compose
 
 from src.data import Data
-from src.datasets.dm_rail_config import ID2TRAINID
+from src.datasets.dm_rail_config import ID2TRAINID, CLASS_NAMES
 from src.transforms import instantiate_datamodule_transforms
 from src.utils import init_config
 import time
@@ -245,6 +245,9 @@ def process_file(filepath, pre_transform, args):
             classification[idx] if classification is not None else None,
             args.max_intensity)
         nag = pre_transform(data)
+        if args.print_nag_scores:
+            print(f"nag: {nag}")
+            print(f"oracle: {nag[0].semantic_segmentation_oracle(len(CLASS_NAMES))}")
 
         max_level = nag.num_levels - 1
         bad = [l for l in args.levels if not 1 <= l <= max_level]

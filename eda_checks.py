@@ -46,7 +46,7 @@ def check_histogram(las, filepath, threshold=50, num_bins=200):
     print("==================================================")
 
 
-def check_denstiy(las, filepath):
+def check_density(las, filepath):
     print(f"Checking density for {filepath.name}")
     x, y, z = las.x, las.y, las.z
     
@@ -57,15 +57,15 @@ def check_denstiy(las, filepath):
     volume = length * width * height
     density = len(x)/volume
 
-    print(f"density: {density}")
+    print(f"{filepath.name}: num_points: {len(x)}, length: {length:.4f}, width: {width:.4f}, height: {height:.4f}, volume: {volume:.4f}, density: {density:.4f}")
 
 
 def main(input_dir):
     filepaths = list(input_dir.iterdir())
     for file in filepaths:
         las = read_las_or_laz(file)
-        check_histogram(las, file)
-        check_denstiy(file)
+        # check_histogram(las, file)
+        check_density(las, file)
     # break
 
 if __name__ == "__main__":
