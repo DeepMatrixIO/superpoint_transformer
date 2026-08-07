@@ -76,6 +76,7 @@ from torch_scatter import scatter_mean
 from torch_geometric.transforms import Compose
 
 from src.data import Data
+from src.datasets.dm_rail_config import ID2TRAINID, CLASS_NAMES
 from src.transforms import instantiate_datamodule_transforms
 from src.utils import init_config
 from src.utils.color import to_float_rgb
@@ -441,6 +442,9 @@ def process_file(filepath, pre_transform, id2trainid, num_classes, args):
             num_classes,
             rgb=tuple(c[idx] for c in rgb) if rgb is not None else None)
         nag = pre_transform(data)
+        if args.print_nag_scores:
+            print(f"nag: {nag}")
+            print(f"oracle: {nag[0].semantic_segmentation_oracle(len(CLASS_NAMES))}")
 
         max_level = nag.num_levels - 1
         bad = [l for l in args.levels if not 1 <= l <= max_level]

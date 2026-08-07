@@ -2,20 +2,23 @@
 
 # Local variables
 PROJECT_NAME=spt
-PYTHON=3.8
+PYTHON=3.9
 TORCH=2.2.0
 CUDA_SUPPORTED=(11.8 12.1)
 
+export CUDA_HOME=/usr/local/cuda
+
+
 # Check if torchsparse should be installed
-INSTALL_TORCHSPARSE=false
-if [[ "$1" == "with_torchsparse" ]]; then
-    INSTALL_TORCHSPARSE=true
-elif [[ -n "$1" ]]; then
-    echo "Unknown argument: $1"
-    echo "Usage: ./install.sh [with_torchsparse]"
-    echo "  with_torchsparse: Install TorchSparse (optional dependency)"
-    exit 1
-fi
+# INSTALL_TORCHSPARSE=false
+# if [[ "$1" == "with_torchsparse" ]]; then
+#     INSTALL_TORCHSPARSE=true
+# elif [[ -n "$1" ]]; then
+#     echo "Unknown argument: $1"
+#     echo "Usage: ./install.sh [with_torchsparse]"
+#     echo "  with_torchsparse: Install TorchSparse (optional dependency)"
+#     exit 1
+# fi
 
 
 # Recover the project's directory from the position of the install.sh
@@ -122,33 +125,48 @@ pip install torch-graph-components
 
 echo
 echo
+
+##### to be run as needed; this is just reference
+
+### rm -rf src/dependencies/FRNN
+### rm -rf src/dependencies/torchsparse
+
+#### # 2. Wipe every cached build (this is the #1 fix)
+### rm -rf ~/.cache/torch_extensions/*
+### rm -rf /tmp/torch_extensions/*
+### rm -rf ~/.cache/pip/*
+
+### rm -rf build dist *.egg-info torchsparse.egg-info __pycache__ 2>/dev/null || true
+
+
 echo "⭐ Installing FRNN"
 echo
 git clone --recursive https://github.com/lxxue/FRNN.git src/dependencies/FRNN
 
+pip install -U numpy==1.26
 # install a prefix_sum routine first
 cd src/dependencies/FRNN/external/prefix_sum
-pip install .
+pip install . --no-build-isolation
 
 # install FRNN
 cd ../../ # back to the {FRNN} directory
-pip install .
+pip install . --no-build-isolation
 cd ../../../
 
 # install TorchSparse (optional)
-if [[ "$INSTALL_TORCHSPARSE" == true ]]; then
-    echo
-    echo
-    echo "⭐ Installing TorchSparse"
-    echo
-    git clone https://github.com/mit-han-lab/torchsparse.git src/dependencies/torchsparse
-    pip install backports.cached-property
-    pip install rootpath
-    conda install -y google-sparsehash -c bioconda
-    cd src/dependencies/torchsparse
-    pip install .
-    cd ../../../
-fi
+# if [[ "$INSTALL_TORCHSPARSE" == true ]]; then
+echo
+echo
+echo "⭐ Installing TorchSparse"
+echo
+git clone https://github.com/mit-han-lab/torchsparse.git src/dependencies/torchsparse
+pip install backports.cached-property
+pip install rootpath
+conda install -y google-sparsehash -c bioconda
+cd src/dependencies/torchsparse
+pip install . --no-build-isolation
+cd ../../../
+# fi
 
 # let user know
 echo

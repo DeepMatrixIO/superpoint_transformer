@@ -277,7 +277,9 @@ def process_local_tile(
         id2trainid=id2trainid,
         rgb=rgb,
         intensity=intensity,
-        max_intensity=max_intensity)
+        max_intensity=max_intensity,
+        semantic=False,
+        remap=True)
     nag = transforms_dict['pre_transform'](local_data)
     nag = nag.cuda()
     print("pre_transform done")
@@ -318,7 +320,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-f", "--filepath", type=str, required=True)
     parser.add_argument("-o", "--output", type=str, default=None,
-                        help="Output LAZ file path (default: <input>_processed.laz)")
+                        help="Output LAZ file path (default: <input>_predicted.laz)")
     parser.add_argument("-c", "--ckpt", type=str, default=None,
                         help="Checkpoint file path")
     parser.add_argument("-e", "--experiment", type=str,
