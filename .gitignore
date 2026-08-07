@@ -175,3 +175,4 @@ outputs
 wandb
 **/*.laz
 *.laz*
+logs*/**
