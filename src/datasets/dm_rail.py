@@ -14,14 +14,14 @@ __all__ = ["RAIL_DATA"]
 
 
 def read_local_tile(
-        filepath, 
-        xyz=True, 
-        rgb=False, 
-        intensity=True, 
-        semantic=True, 
+        filepath,
+        xyz=True,
+        rgb=False,
+        intensity=True,
+        semantic=True,
         instance=False,
-        remap=True, 
-        max_intensity=65535):
+        remap=True,
+        max_intensity="auto"):
     """
         Read a Vancouver tile saved as LAS.
 
@@ -52,22 +52,22 @@ def read_local_tile(
     # las.y -= las.y.min()
     # las.z -= las.z.min()
 
-    # Populate data with point coordinates 
+    from eda_checks import check_density
+    check_density(las, filepath)
+
+    # Populate data with point coordinates
     if xyz:
-        # Apply the scale provided by the LAS header
         pos = torch.stack([
             torch.tensor(las[axis])
-            for axis in ["x", "y", "z"]], dim=-1)
-        # pos *= las.header.scale
-        # pos_offset = pos[0]
-        pos_offset = torch.tensor([pos[:,0].min().item(),
-                                pos[:,1].min().item(), 
-                                pos[:,2].min().item()])
+            for axis in ["X", "Y", "Z"]], dim=-1)
+
+        pos *= las.header.scale
+        pos_offset = pos[0]
         data.pos = (pos - pos_offset).float()
         data.pos_offset = pos_offset
-        # data.pos_offset = torch.tensor([las.x.min(), las.y.min(), las.z.min()])
-
+    else:
     # Populate data with point RGB colors
+        raise ValueError("XYZ coordinates are required")
     if rgb:
         # RGB stored in uint16 lives in [0, 65535]
         data.rgb = to_float_rgb(torch.stack([
@@ -77,6 +77,8 @@ def read_local_tile(
     # Populate data with point LiDAR intensity
     if intensity:
         # Heuristic to bring the intensity distribution in [0, 1]
+        if max_intensity == "auto":
+            max_intensity = las['intensity'].max()
         data.intensity = torch.FloatTensor(
             las['intensity'].astype('float32')
         ).clip(min=0, max=max_intensity) / max_intensity
