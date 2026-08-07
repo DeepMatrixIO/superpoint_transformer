@@ -127,7 +127,7 @@ pre_transform:
         overwrite: ${datamodule.point_hf_overwrite}
     - transform: GroundElevation
       params:
-        model: 'ransac'
+        model: ${datamodule.ground_model}
         z_threshold: ${datamodule.ground_threshold}
         xy_grid: ${datamodule.ground_xy_grid}
         scale: ${datamodule.ground_scale}
