@@ -175,3 +175,5 @@ outputs
 wandb
 **/*.laz
 *.laz*
+logs*/**
+model_checkpoints
