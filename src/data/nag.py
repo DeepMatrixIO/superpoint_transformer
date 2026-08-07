@@ -365,8 +365,11 @@ class NAG(TensorHolderMixIn):
                 idx_sub, update_sub=True, update_super=False)
 
             # Directly update the 'super_index' using 'sub_super' from
-            # the above level
-            data_list[i].super_index = sub_super
+            # the above level. When 'sub_super' is None, the above level
+            # required no reindexing, so the existing 'super_index'
+            # carried over by 'select' is still valid and must be kept.
+            if sub_super is not None:
+                data_list[i].super_index = sub_super
 
         # Iteratively update higher hierarchy levels
         for i in range(i_level + 1, self.absolute_num_levels):
@@ -378,9 +381,12 @@ class NAG(TensorHolderMixIn):
             data_list[i], _, out_super = self[i].select(
                 idx_super, update_sub=False, update_super=True)
 
-            # Directly update the 'sub' using 'super_sub' from the above
-            # level
-            data_list[i].sub = super_sub
+            # Directly update the 'sub' using 'super_sub' from the below
+            # level. When 'super_sub' is None, the below level required no
+            # reindexing, so the existing 'sub' carried over by 'select'
+            # is still valid and must be kept.
+            if super_sub is not None:
+                data_list[i].sub = super_sub
 
         # The higher level InstanceData needs to be informed of the
         # select operation. Otherwise, instance labels of higher levels
