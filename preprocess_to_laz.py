@@ -32,6 +32,16 @@ one output LAZ per tile — or one merged LAZ per input file with
 Cluster IDs are offset across tiles by default, so they are unique
 across all tiles of one input file (use --per-tile-ids to disable).
 
+When the input clouds carry semantic labels, the quality of every
+exported clustering is measured with the *partition oracle*: each
+cluster is assumed to predict the dominant label among its points, which
+is the best a model could ever do with this partition. The resulting
+per-class IoU (plus mIoU, OA and mAcc) is printed for every tile and
+accumulated per input file and over the whole run, then written to
+``<output_dir>/<config_name>_metrics.txt``. The level-0 voxels are
+scored too, as the ceiling the coarser levels should be read against.
+Set ``no_metrics`` to skip.
+
 The preprocessing itself is configured through Hydra: pick the
 experiment with the ``experiment`` key and tweak any datamodule
 parameter (voxel size, regularization, ...) with ``overrides``.
@@ -66,26 +76,47 @@ import gc
 import glob
 import importlib
 import json
+import time
 from pathlib import Path
 
 import hydra
 import laspy
 import numpy as np
 import torch
-from torch_scatter import scatter_mean
 from torch_geometric.transforms import Compose
+from torch_scatter import scatter_mean, scatter_sum
 
+from export_recursive_tiles_laz import compute_tile_indices
 from src.data import Data
-from src.datasets.dm_rail_config import ID2TRAINID, CLASS_NAMES
+from src.metrics import ConfusionMatrix
 from src.transforms import instantiate_datamodule_transforms
 from src.utils import init_config
 from src.utils.color import to_float_rgb
-import time
 
-from export_recursive_tiles_laz import compute_tile_indices
+GEOF_DIMS = ['linearity', 'verticality', 'planarity', 'scattering', 'elevation',
+            'curvature',
+            'length',
+            'surface',
+            'volume',
+            # 'normal',
+            'density',
+            'intensity']
 
+def resolve_dataset_module(cfg):
+    """Return the python module defining the dataset targeted by the
+    resolved config's datamodule.
 
-GEOF_DIMS = ['linearity', 'verticality', 'planarity', 'scattering', 'elevation']
+    Dataset-specific constants (`ID2TRAINID`, `CLASS_NAMES`) must match
+    the experiment at hand rather than be hardcoded for one dataset, so
+    we look them up in the module of the datamodule's `_DATASET_CLASS`.
+    """
+    dm_cls = hydra.utils.get_class(cfg.datamodule._target_)
+    dataset_cls = getattr(dm_cls, '_DATASET_CLASS', None)
+    if dataset_cls is None:
+        raise RuntimeError(
+            f"Cannot resolve the dataset class for datamodule "
+            f"{cfg.datamodule._target_}: no `_DATASET_CLASS` attribute.")
+    return importlib.import_module(dataset_cls.__module__)
 
 
 def resolve_id2trainid(cfg):
@@ -95,32 +126,39 @@ def resolve_id2trainid(cfg):
     The mapping must match the datamodule's `num_classes` (which drives
     the `y`-histogram size in `GridSampling3D`): applying a table from a
     different dataset produces train IDs outside `[0, num_classes]` and
-    crashes the histogram with a CUDA index-out-of-bounds. Rather than
-    hardcoding one dataset's table, we look it up from the datamodule's
-    `_DATASET_CLASS` module so the same script works for any experiment.
+    crashes the histogram with a CUDA index-out-of-bounds.
     """
-    dm_cls = hydra.utils.get_class(cfg.datamodule._target_)
-    dataset_cls = getattr(dm_cls, '_DATASET_CLASS', None)
-    if dataset_cls is None:
-        raise RuntimeError(
-            f"Cannot resolve the dataset class for datamodule "
-            f"{cfg.datamodule._target_}: no `_DATASET_CLASS` attribute.")
-    module = importlib.import_module(dataset_cls.__module__)
+    module = resolve_dataset_module(cfg)
     if not hasattr(module, 'ID2TRAINID'):
         raise RuntimeError(
-            f"Dataset module '{dataset_cls.__module__}' does not define "
+            f"Dataset module '{module.__name__}' does not define "
             f"`ID2TRAINID`; cannot remap raw LAS classes to train IDs.")
     return np.asarray(module.ID2TRAINID)
 
 
+def resolve_class_names(cfg, num_classes):
+    """Return the name of each of the `num_classes` valid classes, for
+    pretty-printing the per-class IoU.
+
+    Datasets append an 'ignored'/'void' name to `CLASS_NAMES` (and some
+    do not), so the list is truncated to the valid classes and padded
+    with placeholders if too short.
+    """
+    module = resolve_dataset_module(cfg)
+    names = [str(n) for n in getattr(module, 'CLASS_NAMES', None) or []]
+    names = names[:num_classes]
+    names += [f'class_{i}' for i in range(len(names), num_classes)]
+    return names
+
+
 def load_pre_transform(experiment, overrides, full_pipeline=False):
     """Instantiate the datamodule's `pre_transform` pipeline from the
-    Hydra config, along with the dataset's `ID2TRAINID` label mapping and
-    its `num_classes`. Unless `full_pipeline`, the pipeline is truncated
-    right after `CutPursuitPartition`: the subsequent transforms
-    (SegmentFeatures, RadiusHorizontalGraph, ...) only build the
-    superpoint graph used for training and do not affect cluster
-    assignments nor point-wise geometric features.
+    Hydra config, along with the dataset's `ID2TRAINID` label mapping,
+    its `num_classes` and its class names. Unless `full_pipeline`, the
+    pipeline is truncated right after `CutPursuitPartition`: the
+    subsequent transforms (SegmentFeatures, RadiusHorizontalGraph, ...)
+    only build the superpoint graph used for training and do not affect
+    cluster assignments nor point-wise geometric features.
     """
     cfg = init_config(
         "train.yaml", overrides=[f"experiment={experiment}"] + list(overrides))
@@ -131,9 +169,10 @@ def load_pre_transform(experiment, overrides, full_pipeline=False):
     # read it from the datamodule config so label sanitization stays
     # dataset-agnostic (see `build_tile_data`).
     num_classes = int(cfg.datamodule.num_classes)
+    class_names = resolve_class_names(cfg, num_classes)
 
     if full_pipeline:
-        return pre_transform, id2trainid, num_classes
+        return pre_transform, id2trainid, num_classes, class_names
 
     names = [t.__class__.__name__ for t in pre_transform.transforms]
     partition_names = [
@@ -141,9 +180,10 @@ def load_pre_transform(experiment, overrides, full_pipeline=False):
     if not partition_names:
         print("WARNING: no partition transform found in pre_transform, "
               "running the full pipeline")
-        return pre_transform, id2trainid, num_classes
+        return pre_transform, id2trainid, num_classes, class_names
     i = names.index(partition_names[0])
-    return Compose(pre_transform.transforms[:i + 1]), id2trainid, num_classes
+    return Compose(pre_transform.transforms[:i + 1]), id2trainid, num_classes, \
+        class_names
 
 
 def build_tile_data(
@@ -314,6 +354,196 @@ def cluster_superpoints(
     return labels.astype(np.uint32), int(labels.max()) + 1
 
 
+def oracle_confusion_matrix(y_hist, num_classes):
+    """Confusion matrix of the *partition oracle* for one clustering.
+
+    The oracle is the best model this partition could ever support: each
+    cluster predicts the dominant (non-void) label among the points it
+    holds. The IoUs derived from this confusion matrix therefore measure
+    how well the clusters respect the semantic boundaries — a cluster
+    bleeding across two classes costs IoU on both, whatever the model
+    trained on top.
+
+    `y_hist` holds one `[num_classes + 1]` label histogram per cluster
+    (the last bin being 'void'), as produced by `GridSampling3D` at
+    level 0 and propagated up the NAG by the partition transform.
+
+    NB: those histograms count *input points* (`GridSampling3D` bins the
+    labels of the points falling in each voxel), so every point of the
+    tile weighs in once, except any dropped by the `pre_transform`.
+
+    :return: the `[num_classes, num_classes]` confusion matrix, or None
+        if `y_hist` is missing or malformed
+    """
+    if y_hist is None or y_hist.dim() != 2 or y_hist.shape[1] < num_classes:
+        return None
+    y_hist = y_hist.cpu()
+    pred = y_hist[:, :num_classes].argmax(dim=1)
+    cm = ConfusionMatrix(num_classes)
+    cm.update(pred, y_hist)
+    return cm.confmat.clone()
+
+
+def tile_oracle_confusion_matrices(
+        nag, num_classes, levels, level_names, instance_labels=None,
+        instance_name=None, instance_level=None, num_instances=None):
+    """Compute one oracle confusion matrix per exported clustering of a
+    tile: the level-0 voxels (the upper bound imposed by voxelization
+    alone, against which the coarser levels should be read), each
+    exported partition level, and, if any, the instance clusters
+    produced by `cluster_superpoints`.
+
+    Returns an empty dict when the tile carries no semantic labels.
+    """
+    if getattr(nag[0], 'y', None) is None:
+        return {}
+
+    confmats = {}
+    cm = oracle_confusion_matrix(nag[0].y, num_classes)
+    if cm is not None:
+        confmats['voxels (level 0)'] = cm
+
+    for level in levels:
+        cm = oracle_confusion_matrix(getattr(nag[level], 'y', None), num_classes)
+        if cm is None:
+            print(f"  metrics: no labels at level {level}, skipping")
+            continue
+        confmats[f"{level_names[level]} (level {level})"] = cm
+
+    if instance_labels is not None and instance_labels.size > 0:
+        # The instance clusters are groups of `instance_level`
+        # superpoints, so their label histograms are the sum of the
+        # superpoint ones
+        y = nag[instance_level].y
+        if y is not None:
+            idx = torch.from_numpy(instance_labels.astype(np.int64))
+            y_hist = scatter_sum(
+                y.cpu(), idx, dim=0, dim_size=num_instances)
+            cm = oracle_confusion_matrix(y_hist, num_classes)
+            if cm is not None:
+                confmats[f"{instance_name} (clustered level "
+                         f"{instance_level})"] = cm
+
+    return confmats
+
+
+def format_confusion_matrix(confmat, class_names, compact=False):
+    """Render an oracle confusion matrix as report lines: the mIoU/OA/
+    mAcc summary, then the per-class IoU — one compact line for per-tile
+    logging, a table with the per-class point support otherwise.
+
+    Classes absent from the tile (no ground truth and no prediction) are
+    marked 'n/a' and excluded from the mIoU, as in `ConfusionMatrix`.
+    """
+    # All-void input (e.g. an unlabeled cloud) would otherwise print a
+    # wall of 'n/a' with a meaningless 0 mIoU
+    if confmat.sum() == 0:
+        return ["no annotated points (all labels are void)"]
+
+    cm = ConfusionMatrix.from_confusion_matrix(confmat)
+    iou, seen = cm.iou()
+    iou, seen = iou.tolist(), seen.tolist()
+    lines = [
+        f"mIoU {float(cm.miou()):6.2f} | OA {float(cm.oa()):6.2f} | "
+        f"mAcc {float(cm.macc()):6.2f}"]
+
+    if compact:
+        lines.append("  ".join(
+            f"{n}:{v:.1f}" if s else f"{n}:n/a"
+            for n, v, s in zip(class_names, iou, seen)))
+        return lines
+
+    # `ConfusionMatrix` rows are ground truth, columns predictions, so
+    # the row sums give the number of annotated points per class
+    support = confmat.sum(dim=1).tolist()
+    lines.append(f"{'class':<24}{'IoU':>8}{'points':>14}")
+    for n, v, s, c in zip(class_names, iou, seen, support):
+        lines.append(
+            f"{n:<24}{v:8.2f}{c:>14,}" if s
+            else f"{n:<24}{'n/a':>8}{c:>14,}")
+    return lines
+
+
+class OracleReport:
+    """Accumulate the partition-oracle confusion matrices of every tile,
+    print them as they come and write the per-tile, per-file and overall
+    per-class IoU to a text report.
+
+    Confusion matrices are summed rather than the metrics averaged, so
+    the per-file and overall figures are exactly what one would get by
+    running the oracle on all the tiles at once.
+    """
+
+    def __init__(self, path, class_names, header_lines):
+        self.path = Path(path)
+        self.class_names = class_names
+        self.lines = list(header_lines)
+        self.file_confmats = {}
+        self.total_confmats = {}
+        self.num_files = 0
+        self.num_tiles = 0
+
+    @staticmethod
+    def _accumulate(store, confmats):
+        for name, cm in confmats.items():
+            store[name] = store[name] + cm if name in store else cm.clone()
+
+    def _emit(self, title, confmats, compact):
+        block = [title]
+        for name, cm in confmats.items():
+            block.append(f"[{name}]")
+            block += [
+                f"  {l}"
+                for l in format_confusion_matrix(cm, self.class_names, compact)]
+        block.append("")
+        print("\n".join(block))
+        self.lines += block
+
+    def add_tile(self, tile_label, confmats):
+        """Report and accumulate the confusion matrices of one tile."""
+        if not confmats:
+            return
+        self.num_tiles += 1
+        self._accumulate(self.file_confmats, confmats)
+        self._accumulate(self.total_confmats, confmats)
+        self._emit(f"--- {tile_label} ---", confmats, compact=True)
+
+    def start_file(self, file_label):
+        self.file_confmats = {}
+        self.lines.append(f"=== {file_label} ===")
+        self.lines.append("")
+
+    def end_file(self, file_label):
+        """Report the metrics accumulated over all the tiles of one input
+        file, then flush the report to disk so long runs keep a usable
+        report even if interrupted.
+        """
+        if self.file_confmats:
+            self.num_files += 1
+            self._emit(
+                f"=== {file_label}: all tiles ===", self.file_confmats,
+                compact=False)
+        self.file_confmats = {}
+        self.flush()
+
+    def finalize(self):
+        """Report the metrics accumulated over all input files."""
+        if not self.total_confmats:
+            print("No semantic labels found in the inputs: no metrics written")
+            return
+        if self.num_files > 1:
+            self._emit(
+                f"=== ALL FILES ({self.num_files} files, {self.num_tiles} "
+                f"tiles) ===", self.total_confmats, compact=False)
+        self.flush()
+        print(f"Metrics written to {self.path}")
+
+    def flush(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, 'w') as f:
+            f.write("\n".join(self.lines) + "\n")
+
+
 def write_output_laz(
         path, header_scales, header_offsets, X, Y, Z, intensity,
         classification, rgb, cluster_fields, geof_fields):
@@ -348,6 +578,8 @@ def write_output_laz(
         values = values.astype(np.float64)
         vmin, vmax = float(values.min()), float(values.max())
         scale = max((vmax - vmin) / 65535.0, 1e-9)
+        if name == "intensity":
+            continue
         las.add_extra_dim(laspy.ExtraBytesParams(
             name=name,
             type=np.uint16,
@@ -359,9 +591,12 @@ def write_output_laz(
     las.write(str(path))
 
 
-def process_file(filepath, pre_transform, id2trainid, num_classes, args):
+def process_file(
+        filepath, pre_transform, id2trainid, num_classes, args, report=None):
     filepath = Path(filepath)
     print(f"\n=== {filepath} ===")
+    if report is not None:
+        report.start_file(filepath.name)
     start = time.time()
     las = laspy.read(str(filepath))
     dims = set(las.point_format.dimension_names)
@@ -444,7 +679,6 @@ def process_file(filepath, pre_transform, id2trainid, num_classes, args):
         nag = pre_transform(data)
         if args.print_nag_scores:
             print(f"nag: {nag}")
-            print(f"oracle: {nag[0].semantic_segmentation_oracle(len(CLASS_NAMES))}")
 
         max_level = nag.num_levels - 1
         bad = [l for l in args.levels if not 1 <= l <= max_level]
@@ -463,13 +697,16 @@ def process_file(filepath, pre_transform, id2trainid, num_classes, args):
         # the tile, used to keep ids unique across tiles.
         cluster_fields = {}
         field_num_ids = {}
+        level_names = {}
         for level in args.levels:
             name = "cluster" if len(args.levels) == 1 \
                 else f"cluster_level{level}"
             cluster_fields[name] = raw_to_level_index(nag, level)
             field_num_ids[name] = int(nag[level].num_nodes)
+            level_names[level] = name
 
         n_inst = None
+        sp_labels = None
         if args.cluster:
             sp_labels, n_inst = cluster_superpoints(
                 nag, args.cluster_level, args.cluster_features,
@@ -478,6 +715,17 @@ def process_file(filepath, pre_transform, id2trainid, num_classes, args):
             raw_sp = raw_to_level_index(nag, args.cluster_level)
             cluster_fields[args.instance_field] = sp_labels[raw_sp]
             field_num_ids[args.instance_field] = n_inst
+
+        # Oracle metrics of the clusterings exported for this tile. Done
+        # before the ID offsetting below, which does not affect them
+        tile_confmats = {}
+        if report is not None:
+            tile_confmats = tile_oracle_confusion_matrices(
+                nag, num_classes, args.levels, level_names,
+                instance_labels=sp_labels,
+                instance_name=args.instance_field,
+                instance_level=args.cluster_level,
+                num_instances=n_inst)
 
         if not per_tile_ids:
             for name in cluster_fields:
@@ -504,6 +752,7 @@ def process_file(filepath, pre_transform, id2trainid, num_classes, args):
             for name, values in geof_fields.items():
                 if name not in merged_geof:
                     merged_geof[name] = np.zeros(num_points, np.float32)
+                print(name)
                 merged_geof[name][idx] = values
             n_sp = {l: int(nag[l].num_nodes) for l in args.levels}
             inst = f", instances: {n_inst}" if n_inst is not None else ""
@@ -524,6 +773,10 @@ def process_file(filepath, pre_transform, id2trainid, num_classes, args):
                   f"({len(idx)} points, superpoints per level: {n_sp}"
                   f"{inst}) {time.time() - start:.1f}s")
 
+        if report is not None:
+            report.add_tile(
+                f"{stem} tile {i + 1}/{num_tiles}", tile_confmats)
+
         del nag, data
         gc.collect()
         torch.cuda.empty_cache()
@@ -538,6 +791,9 @@ def process_file(filepath, pre_transform, id2trainid, num_classes, args):
         print(f"{merged_path} ({num_points} points, total ids per field: "
               f"{ {k: int(v) for k, v in id_offsets.items()} }) "
               f"{time.time() - start:.1f}s")
+
+    if report is not None:
+        report.end_file(filepath.name)
 
 
 # Every run parameter with its default value. Keys map one-to-one to
@@ -571,6 +827,9 @@ def process_file(filepath, pre_transform, id2trainid, num_classes, args):
 #   overrides              : extra Hydra overrides, e.g.
 #                            ["datamodule.voxel=0.35"].
 #   no_geof                : do not write the geometric feature extra dims.
+#   no_metrics             : do not compute the partition oracle metrics
+#                            (per-class IoU, mIoU, OA, mAcc) nor write the
+#                            '<config_name>_metrics.txt' report.
 #   full_pre_transform     : run the complete pre_transform pipeline instead
 #                            of stopping after the partition transform.
 #   single_file            : write one merged LAZ per input file instead of
@@ -584,7 +843,7 @@ CONFIG_DEFAULTS = {
     "steps": 6,
     "levels": [1],
     "cluster": False,
-    "cluster_level": 1,
+    "cluster_level": 0,
     "cluster_features": GEOF_DIMS,
     "cluster_threshold": 1.0,
     "cluster_spatial_weight": 0.3,
@@ -593,6 +852,7 @@ CONFIG_DEFAULTS = {
     "experiment": "semantic/dm_rails",
     "overrides": [],
     "no_geof": False,
+    "no_metrics": False,
     "full_pre_transform": False,
     "single_file": False,
     "per_tile_ids": False,
@@ -646,6 +906,9 @@ def load_run_config(config_path):
             inputs.append(Path(pattern))
     cfg["input"] = inputs
     cfg["output_dir"] = Path(cfg["output_dir"])
+    # Used to name the metrics report after the config that produced it
+    cfg["config_name"] = config_path.stem
+    cfg["config_path"] = config_path
 
     return argparse.Namespace(**cfg)
 
@@ -662,6 +925,7 @@ def main():
              "'input' and 'output_dir'; all others fall back to their "
              "defaults.")
     args = load_run_config(parser.parse_args().config)
+    args.print_nag_scores = True
 
     if args.steps < 0:
         raise ValueError("`steps` must be >= 0.")
@@ -674,15 +938,44 @@ def main():
         if not Path(f).exists():
             raise FileNotFoundError(f"Input file does not exist: {f}")
 
-    pre_transform, id2trainid, num_classes = load_pre_transform(
+    pre_transform, id2trainid, num_classes, class_names = load_pre_transform(
         args.experiment, args.overrides,
         full_pipeline=args.full_pre_transform)
     print("Loaded pre_transform:")
     for t in pre_transform.transforms:
         print(f"  - {t.__class__.__name__}")
 
+    report = None
+    if not args.no_metrics:
+        report = OracleReport(
+            args.output_dir / f"{args.config_name}_metrics.txt",
+            class_names,
+            ["Partition oracle metrics",
+             f"config     : {args.config_path}",
+             f"experiment : {args.experiment}",
+             f"overrides  : {list(args.overrides)}",
+             f"levels     : {list(args.levels)}"
+             + (f", instances at level {args.cluster_level}"
+                if args.cluster else ""),
+             f"tiles/file : {2 ** args.steps} (steps={args.steps})",
+             f"classes    : {len(class_names)} {class_names}",
+             "",
+             "Each cluster is assumed to predict the dominant label among "
+             "its points",
+             "(partition oracle = highest achievable performance with this "
+             "partition).",
+             "Every input point weighs in once. Per-tile scores are "
+             "compact, per-file and",
+             "overall scores are summed over the tiles' confusion "
+             "matrices.",
+             ""])
+
     for f in args.input:
-        process_file(f, pre_transform, id2trainid, num_classes, args)
+        process_file(
+            f, pre_transform, id2trainid, num_classes, args, report=report)
+
+    if report is not None:
+        report.finalize()
 
 
 if __name__ == "__main__":
